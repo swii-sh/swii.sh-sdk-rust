@@ -1,0 +1,298 @@
+use crate::proto::connect::StreamAuthorizationProof;
+use hmac::{Hmac, Mac};
+use ring::signature::{self, UnparsedPublicKey};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::time::{SystemTime, UNIX_EPOCH};
+use x509_cert::der::oid::ObjectIdentifier;
+use x509_cert::der::{Decode, Encode};
+use x509_cert::Certificate;
+
+const OID_CN: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.3");
+const OID_RSA_ENCRYPTION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
+const OID_RSA_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11");
+const OID_RSA_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.12");
+const OID_RSA_SHA512: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.13");
+const OID_EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
+const OID_CURVE_P256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
+const OID_CURVE_P384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
+const OID_ECDSA_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
+const OID_ECDSA_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.3");
+const OID_ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
+
+pub fn verify_proof(
+    proof: &StreamAuthorizationProof,
+    ca_cert: Option<&str>,
+    auth_token: Option<&str>,
+) -> bool {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    if proof.expires_at <= 0 || now > (proof.expires_at as u64) {
+        return false;
+    }
+
+    if proof.hops.is_empty() {
+        return false;
+    }
+
+    let has_cert = proof.hops.iter().any(|h| !h.cert.is_empty());
+
+    if has_cert {
+        match ca_cert {
+            Some(ca) if !ca.trim().is_empty() => verify_asymmetric(proof, ca, now),
+            _ => false,
+        }
+    } else if let Some(token) = auth_token {
+        verify_hmac(proof, token)
+    } else {
+        false
+    }
+}
+
+pub(crate) fn get_signable_bytes(
+    proof: &StreamAuthorizationProof,
+    node_id: &str,
+    up_to_hop: usize,
+) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    hasher.update(proof.session_id.as_bytes());
+
+    let exp_bytes = (proof.expires_at as u64).to_be_bytes();
+    hasher.update(exp_bytes);
+
+    hasher.update(proof.target_portal.as_bytes());
+
+    if let Some(client) = &proof.client {
+        hasher.update(client.user_id.as_bytes());
+        hasher.update(client.realm.as_bytes());
+        let mut keys: Vec<&String> = client.claims.keys().collect();
+        keys.sort();
+        for k in keys {
+            hasher.update(k.as_bytes());
+            hasher.update(client.claims.get(k).unwrap().as_bytes());
+        }
+    }
+
+    hasher.update(node_id.as_bytes());
+
+    for hop in proof.hops.iter().take(up_to_hop) {
+        hasher.update(hop.node_id.as_bytes());
+        hasher.update(&hop.signature);
+    }
+
+    hasher.finalize().to_vec()
+}
+
+fn verify_hmac(proof: &StreamAuthorizationProof, token: &str) -> bool {
+    if proof.hops.is_empty() {
+        return false;
+    }
+    for (i, hop) in proof.hops.iter().enumerate() {
+        if hop.key_type != "hmac-sha256" || hop.signature.is_empty() {
+            return false;
+        }
+        let signable_bytes = get_signable_bytes(proof, &hop.node_id, i);
+        let mut mac = match Hmac::<Sha256>::new_from_slice(token.as_bytes()) {
+            Ok(m) => m,
+            Err(_) => return false,
+        };
+        mac.update(&signable_bytes);
+        if mac.verify_slice(&hop.signature).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn load_ca_certs(ca_source: &str) -> Vec<Certificate> {
+    let pem_bytes = if ca_source.contains("-----BEGIN CERTIFICATE-----") {
+        ca_source.as_bytes().to_vec()
+    } else {
+        match fs::read(ca_source) {
+            Ok(b) => b,
+            Err(_) => return Vec::new(),
+        }
+    };
+
+    let mut slice: &[u8] = &pem_bytes;
+    let ders = match rustls_pemfile::certs(&mut slice).collect::<Result<Vec<_>, _>>() {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+
+    ders.into_iter()
+        .filter_map(|der| Certificate::from_der(der.as_ref()).ok())
+        .collect()
+}
+
+fn cert_is_valid_at(cert: &Certificate, now_secs: u64) -> bool {
+    let nb = cert.tbs_certificate.validity.not_before.to_unix_duration().as_secs();
+    let na = cert.tbs_certificate.validity.not_after.to_unix_duration().as_secs();
+    now_secs >= nb && now_secs <= na
+}
+
+fn cert_common_name(cert: &Certificate) -> Option<String> {
+    for rdn in &cert.tbs_certificate.subject.0 {
+        for atv in rdn.0.iter() {
+            if atv.oid == OID_CN {
+                if let Ok(s) = std::str::from_utf8(atv.value.value()) {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn ec_curve_oid(cert: &Certificate) -> Option<ObjectIdentifier> {
+    let params = cert
+        .tbs_certificate
+        .subject_public_key_info
+        .algorithm
+        .parameters
+        .as_ref()?;
+    ObjectIdentifier::from_der(&params.to_der().ok()?).ok()
+}
+
+fn cert_sig_algorithm(
+    sig_oid: ObjectIdentifier,
+    issuer_cert: &Certificate,
+) -> Option<&'static dyn signature::VerificationAlgorithm> {
+    let issuer_alg = issuer_cert.tbs_certificate.subject_public_key_info.algorithm.oid;
+    if issuer_alg == OID_RSA_ENCRYPTION {
+        if sig_oid == OID_RSA_SHA256 {
+            return Some(&signature::RSA_PKCS1_2048_8192_SHA256);
+        }
+        if sig_oid == OID_RSA_SHA384 {
+            return Some(&signature::RSA_PKCS1_2048_8192_SHA384);
+        }
+        if sig_oid == OID_RSA_SHA512 {
+            return Some(&signature::RSA_PKCS1_2048_8192_SHA512);
+        }
+    } else if issuer_alg == OID_EC_PUBLIC_KEY {
+        let curve = ec_curve_oid(issuer_cert)?;
+        if curve == OID_CURVE_P256 {
+            if sig_oid == OID_ECDSA_SHA256 {
+                return Some(&signature::ECDSA_P256_SHA256_ASN1);
+            }
+            if sig_oid == OID_ECDSA_SHA384 {
+                return Some(&signature::ECDSA_P256_SHA384_ASN1);
+            }
+        } else if curve == OID_CURVE_P384 {
+            if sig_oid == OID_ECDSA_SHA256 {
+                return Some(&signature::ECDSA_P384_SHA256_ASN1);
+            }
+            if sig_oid == OID_ECDSA_SHA384 {
+                return Some(&signature::ECDSA_P384_SHA384_ASN1);
+            }
+        }
+    } else if issuer_alg == OID_ED25519 && sig_oid == OID_ED25519 {
+        return Some(&signature::ED25519);
+    }
+    None
+}
+
+fn verify_cert_issued_by(leaf: &Certificate, ca: &Certificate, now_secs: u64) -> bool {
+    if !cert_is_valid_at(ca, now_secs) {
+        return false;
+    }
+    if leaf.tbs_certificate.issuer != ca.tbs_certificate.subject {
+        return false;
+    }
+    let tbs_der = match leaf.tbs_certificate.to_der() {
+        Ok(b) => b,
+        Err(_) => return false,
+    };
+    let alg = match cert_sig_algorithm(leaf.signature_algorithm.oid, ca) {
+        Some(a) => a,
+        None => return false,
+    };
+    let ca_key_bytes = ca
+        .tbs_certificate
+        .subject_public_key_info
+        .subject_public_key
+        .raw_bytes();
+    let sig_bytes = leaf.signature.raw_bytes();
+    UnparsedPublicKey::new(alg, ca_key_bytes)
+        .verify(&tbs_der, sig_bytes)
+        .is_ok()
+}
+
+fn verify_hop_signature(leaf: &Certificate, signable: &[u8], sig: &[u8]) -> bool {
+    if sig.is_empty() {
+        return false;
+    }
+    let spki = &leaf.tbs_certificate.subject_public_key_info;
+    let key_bytes = spki.subject_public_key.raw_bytes();
+    let alg_oid = spki.algorithm.oid;
+
+    if alg_oid == OID_RSA_ENCRYPTION {
+        return UnparsedPublicKey::new(&signature::RSA_PKCS1_2048_8192_SHA256, key_bytes)
+            .verify(signable, sig)
+            .is_ok();
+    }
+    if alg_oid == OID_EC_PUBLIC_KEY {
+        let curve = match ec_curve_oid(leaf) {
+            Some(c) => c,
+            None => return false,
+        };
+        let verify_alg: &'static dyn signature::VerificationAlgorithm = if curve == OID_CURVE_P256 {
+            &signature::ECDSA_P256_SHA256_ASN1
+        } else if curve == OID_CURVE_P384 {
+            &signature::ECDSA_P384_SHA256_ASN1
+        } else {
+            return false;
+        };
+        return UnparsedPublicKey::new(verify_alg, key_bytes)
+            .verify(signable, sig)
+            .is_ok();
+    }
+    if alg_oid == OID_ED25519 {
+        // Go's SignProofAsymmetric signs sha256(signable) directly for Ed25519.
+        let digest = Sha256::digest(signable);
+        return UnparsedPublicKey::new(&signature::ED25519, key_bytes)
+            .verify(&digest, sig)
+            .is_ok();
+    }
+    false
+}
+
+fn verify_asymmetric(proof: &StreamAuthorizationProof, ca_source: &str, now_secs: u64) -> bool {
+    let ca_certs = load_ca_certs(ca_source);
+    if ca_certs.is_empty() {
+        return false;
+    }
+
+    for (i, hop) in proof.hops.iter().enumerate() {
+        if hop.cert.is_empty() {
+            return false;
+        }
+        let leaf = match Certificate::from_der(&hop.cert) {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        if !cert_is_valid_at(&leaf, now_secs) {
+            return false;
+        }
+        match cert_common_name(&leaf) {
+            Some(cn) if cn == hop.node_id => {}
+            _ => return false,
+        }
+        let trusted = ca_certs
+            .iter()
+            .any(|ca| verify_cert_issued_by(&leaf, ca, now_secs));
+        if !trusted {
+            return false;
+        }
+
+        let signable = get_signable_bytes(proof, &hop.node_id, i);
+        if !verify_hop_signature(&leaf, &signable, &hop.signature) {
+            return false;
+        }
+    }
+
+    true
+}
