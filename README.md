@@ -24,7 +24,7 @@ use swiish_sdk::{Config, SwiishListener};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::builder()
-        .gateway_addr("swii.sh:5858")
+        .gateway_addr("edge.swii.sh:5858")
         .network_id("my-network")
         .auth_token(std::env::var("SWIISH_AUTH_TOKEN")?) // shared or swt1. token
         .name("my-app")                                   // → https://my-app.swii.sh
