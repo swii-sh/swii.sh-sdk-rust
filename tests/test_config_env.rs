@@ -38,6 +38,8 @@ fn test_config_env_fallbacks_and_precedence() {
     for k in [
         "SWIISH_GATEWAY",
         "SWIISH_NETWORK_ID",
+        "SWIISH_ORG",
+        "SWIISH_DOMAIN",
         "SWIISH_PORTAL_NAME",
         "SWIISH_SCHEME",
         "SWIISH_AUTH_TOKEN",
@@ -46,4 +48,27 @@ fn test_config_env_fallbacks_and_precedence() {
     ] {
         env::remove_var(k);
     }
+
+    // Multitenant org + domain derivation without SWIISH_NETWORK_ID or SWIISH_PORTAL_SNI.
+    env::set_var("SWIISH_ORG", "acme");
+    env::set_var("SWIISH_DOMAIN", "acme.com");
+    env::set_var("SWIISH_PORTAL_NAME", "api");
+
+    let mt = Config::builder().build();
+    assert_eq!(mt.org.as_deref(), Some("acme"));
+    assert_eq!(mt.network_id, "acme");
+    assert_eq!(mt.domain.as_deref(), Some("acme.com"));
+    assert_eq!(mt.tls_sni.as_deref(), Some("api.acme.com"));
+
+    let already_qualified = Config::builder()
+        .org("acme")
+        .domain(".ACME.com")
+        .name("api.acme.com")
+        .build();
+    assert_eq!(already_qualified.tls_sni.as_deref(), Some("api.acme.com"));
+
+    for k in ["SWIISH_ORG", "SWIISH_DOMAIN", "SWIISH_PORTAL_NAME"] {
+        env::remove_var(k);
+    }
 }
+
