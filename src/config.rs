@@ -11,6 +11,8 @@ pub struct OidcConfig {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub gateway_addr: String,
+    pub org: Option<String>,
+    pub domain: Option<String>,
     pub network_id: String,
     pub scheme: String,
     pub name: String,
@@ -44,11 +46,28 @@ fn non_empty_env(name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn resolve_domain_sni(name: &str, domain: Option<&str>) -> Option<String> {
+    let dom = domain?.trim().to_ascii_lowercase();
+    let dom = dom.trim_start_matches('.');
+    let pname = name.trim();
+    if dom.is_empty() || pname.is_empty() {
+        return None;
+    }
+    let suffix = format!(".{dom}");
+    if pname.to_ascii_lowercase().ends_with(&suffix) {
+        Some(pname.to_string())
+    } else {
+        Some(format!("{pname}.{dom}"))
+    }
+}
+
 impl ConfigBuilder {
     pub fn new() -> Self {
         Self {
             config: Config {
                 gateway_addr: "".to_string(),
+                org: None,
+                domain: None,
                 network_id: "".to_string(),
                 scheme: "http".to_string(),
                 name: "".to_string(),
@@ -68,6 +87,16 @@ impl ConfigBuilder {
 
     pub fn gateway_addr(mut self, addr: impl Into<String>) -> Self {
         self.config.gateway_addr = addr.into();
+        self
+    }
+
+    pub fn org(mut self, org: impl Into<String>) -> Self {
+        self.config.org = Some(org.into());
+        self
+    }
+
+    pub fn domain(mut self, domain: impl Into<String>) -> Self {
+        self.config.domain = Some(domain.into());
         self
     }
 
@@ -130,9 +159,20 @@ impl ConfigBuilder {
                 self.config.gateway_addr = v;
             }
         }
+        if self.config.org.is_none() {
+            self.config.org = non_empty_env("SWIISH_ORG");
+        }
+        if self.config.domain.is_none() {
+            self.config.domain = non_empty_env("SWIISH_DOMAIN");
+        }
         if self.config.network_id.is_empty() {
             if let Some(v) = non_empty_env("SWIISH_NETWORK_ID") {
                 self.config.network_id = v;
+            } else if let Some(ref org) = self.config.org {
+                let trimmed = org.trim();
+                if !trimmed.is_empty() {
+                    self.config.network_id = trimmed.to_string();
+                }
             }
         }
         if !self.scheme_set {
@@ -160,7 +200,8 @@ impl ConfigBuilder {
             }
         }
         if self.config.tls_sni.is_none() {
-            self.config.tls_sni = non_empty_env("SWIISH_PORTAL_SNI");
+            self.config.tls_sni = non_empty_env("SWIISH_PORTAL_SNI")
+                .or_else(|| resolve_domain_sni(&self.config.name, self.config.domain.as_deref()));
         }
         if !self.insecure_skip_verify_set {
             if let Some(v) = non_empty_env("SWIISH_INSECURE_SKIP_VERIFY") {
