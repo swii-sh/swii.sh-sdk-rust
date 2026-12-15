@@ -17,6 +17,10 @@ pub struct Config {
     pub scheme: String,
     pub name: String,
     pub auth_token: Option<String>,
+    pub app_key: Option<String>,
+    pub oidc_token: Option<String>,
+    pub oidc_token_file: Option<String>,
+    pub token_url: Option<String>,
     pub ca_cert: Option<String>,
     pub server_name: Option<String>,
     pub tls_enabled: bool,
@@ -72,6 +76,10 @@ impl ConfigBuilder {
                 scheme: "http".to_string(),
                 name: "".to_string(),
                 auth_token: None,
+                app_key: None,
+                oidc_token: None,
+                oidc_token_file: None,
+                token_url: None,
                 ca_cert: None,
                 server_name: None,
                 tls_enabled: false,
@@ -118,6 +126,26 @@ impl ConfigBuilder {
 
     pub fn auth_token(mut self, token: impl Into<String>) -> Self {
         self.config.auth_token = Some(token.into());
+        self
+    }
+
+    pub fn app_key(mut self, key: impl Into<String>) -> Self {
+        self.config.app_key = Some(key.into());
+        self
+    }
+
+    pub fn oidc_token(mut self, token: impl Into<String>) -> Self {
+        self.config.oidc_token = Some(token.into());
+        self
+    }
+
+    pub fn oidc_token_file(mut self, path: impl Into<String>) -> Self {
+        self.config.oidc_token_file = Some(path.into());
+        self
+    }
+
+    pub fn token_url(mut self, url: impl Into<String>) -> Self {
+        self.config.token_url = Some(url.into());
         self
     }
 
@@ -187,6 +215,26 @@ impl ConfigBuilder {
         }
         if self.config.auth_token.is_none() {
             self.config.auth_token = non_empty_env("SWIISH_AUTH_TOKEN");
+        }
+        if self.config.app_key.is_none() {
+            self.config.app_key = non_empty_env("SWIISH_APP_KEY");
+        }
+        if self.config.app_key.is_none() {
+            if let Some(ref tok) = self.config.auth_token {
+                if tok.trim().starts_with("swk1.") {
+                    self.config.app_key = Some(tok.trim().to_string());
+                    self.config.auth_token = None;
+                }
+            }
+        }
+        if self.config.oidc_token.is_none() {
+            self.config.oidc_token = non_empty_env("SWIISH_OIDC_TOKEN");
+        }
+        if self.config.oidc_token_file.is_none() {
+            self.config.oidc_token_file = non_empty_env("SWIISH_OIDC_TOKEN_FILE");
+        }
+        if self.config.token_url.is_none() {
+            self.config.token_url = non_empty_env("SWIISH_TOKEN_URL");
         }
         if self.config.ca_cert.is_none() {
             self.config.ca_cert = non_empty_env("SWIISH_AUTH_CA");

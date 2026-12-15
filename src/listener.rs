@@ -12,11 +12,16 @@ use rustls::RootCertStore;
 
 pub struct SwiishListener {
     config: Config,
+    active_token: Option<String>,
     connection: Connection,
 }
 
 impl SwiishListener {
     pub async fn bind(config: Config) -> Result<Self, Box<dyn std::error::Error>> {
+        let active_token = crate::token::resolve_session_token(&config)
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+
         let parts: Vec<&str> = config.gateway_addr.split(':').collect();
         if parts.len() != 2 {
             return Err("Invalid gateway address format, expected host:port".into());
@@ -124,7 +129,7 @@ impl SwiishListener {
         // Write Hello message
         let hello = Hello {
             network_id: config.network_id.clone(),
-            auth: config.auth_token.as_ref().map(|t| crate::proto::edge::hello::Auth::Token(crate::proto::edge::Token {
+            auth: active_token.as_ref().map(|t| crate::proto::edge::hello::Auth::Token(crate::proto::edge::Token {
                 value: t.clone(),
             })),
         };
@@ -184,7 +189,7 @@ impl SwiishListener {
             }
         });
 
-        Ok(Self { config, connection })
+        Ok(Self { config, active_token, connection })
     }
 
     pub async fn accept(&self) -> Result<SwiishStream, Box<dyn std::error::Error + Send + Sync>> {
@@ -218,7 +223,7 @@ impl SwiishListener {
                 let verified = verify_proof(
                     &proof,
                     self.config.ca_cert.as_deref(),
-                    self.config.auth_token.as_deref(),
+                    self.active_token.as_deref(),
                 );
 
                 if !verified {
@@ -226,7 +231,7 @@ impl SwiishListener {
                 }
                 verified_proof = Some(proof);
             } else {
-                if self.config.ca_cert.is_some() || self.config.auth_token.is_some() {
+                if self.config.ca_cert.is_some() || self.active_token.is_some() {
                     continue; // Reject unauthenticated legacy stream when auth is configured
                 }
                 // Fallback / legacy format (e.g. 10 byte header)
