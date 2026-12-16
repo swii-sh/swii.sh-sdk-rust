@@ -1,6 +1,10 @@
 # swiish Rust SDK
 
-Tokio/Quinn SDK for `swiish`. Your service dials **out** to a swiish gateway over QUIC and accepts public traffic as `SwiishStream`s, with no open inbound ports, no public IP and no proxy sidecar.
+[![crates.io](https://img.shields.io/crates/v/swiish-sdk?style=flat-square&labelColor=0b0e14)](https://crates.io/crates/swiish-sdk)
+[![Website](https://img.shields.io/badge/website-swii.sh-38bdf8?style=flat-square&labelColor=0b0e14)](https://swii.sh/sdk/rust/)
+[![Docs](https://img.shields.io/badge/docs-swii.sh%2Fdocs-34d399?style=flat-square&labelColor=0b0e14)](https://swii.sh/docs/)
+
+Tokio/Quinn SDK for [swii.sh](https://swii.sh) (`swiish`). Your service dials **out** to a swiish gateway over QUIC and accepts public traffic as `SwiishStream`s, with no open inbound ports, no public IP and no proxy sidecar. See the [Rust SDK guide](https://swii.sh/sdk/rust/), [full documentation](https://swii.sh/docs/), and [tunnel comparisons](https://swii.sh/compare/).
 
 ## Installation
 

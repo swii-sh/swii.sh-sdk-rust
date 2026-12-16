@@ -6,8 +6,9 @@ license = "MIT"
 description = "Rust Client SDK for swiish zero-trust portals and overlay networks"
 repository = "https://github.com/swii-sh/swii.sh-sdk-rust"
 homepage = "https://swii.sh"
+documentation = "https://swii.sh/sdk/rust/"
 readme = "README.md"
-keywords = ["ztna", "quic", "tunnel", "networking", "zero-trust"]
+keywords = ["swiish", "ztna", "quic", "tunnel", "zero-trust"]
 categories = ["network-programming", "asynchronous"]
 
 [dependencies]
