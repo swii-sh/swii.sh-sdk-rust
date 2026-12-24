@@ -86,6 +86,63 @@ pub(crate) fn get_signable_bytes(
     hasher.finalize().to_vec()
 }
 
+pub(crate) const PROOF_VERSION_V2: u32 = 2;
+const PROOF_V2_DOMAIN: &[u8] = b"swiish-proof-v2\x00";
+
+fn write_len_prefixed(hasher: &mut Sha256, data: &[u8]) {
+    hasher.update((data.len() as u32).to_be_bytes());
+    hasher.update(data);
+}
+
+pub(crate) fn get_signable_bytes_v2(
+    proof: &StreamAuthorizationProof,
+    node_id: &str,
+    up_to_hop: usize,
+) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    hasher.update(PROOF_V2_DOMAIN);
+    write_len_prefixed(&mut hasher, proof.session_id.as_bytes());
+    hasher.update((proof.expires_at as u64).to_be_bytes());
+    write_len_prefixed(&mut hasher, proof.target_portal.as_bytes());
+
+    if let Some(client) = &proof.client {
+        hasher.update([0x01u8]);
+        write_len_prefixed(&mut hasher, client.user_id.as_bytes());
+        write_len_prefixed(&mut hasher, client.realm.as_bytes());
+        hasher.update((client.claims.len() as u32).to_be_bytes());
+        let mut keys: Vec<&String> = client.claims.keys().collect();
+        keys.sort();
+        for k in keys {
+            write_len_prefixed(&mut hasher, k.as_bytes());
+            write_len_prefixed(&mut hasher, client.claims.get(k).unwrap().as_bytes());
+        }
+    } else {
+        hasher.update([0x00u8]);
+    }
+
+    write_len_prefixed(&mut hasher, node_id.as_bytes());
+    let prev_count = proof.hops.len().min(up_to_hop);
+    hasher.update((prev_count as u32).to_be_bytes());
+    for hop in proof.hops.iter().take(prev_count) {
+        write_len_prefixed(&mut hasher, hop.node_id.as_bytes());
+        write_len_prefixed(&mut hasher, &hop.signature);
+    }
+
+    hasher.finalize().to_vec()
+}
+
+pub(crate) fn signable_bytes_for_version(
+    proof: &StreamAuthorizationProof,
+    node_id: &str,
+    up_to_hop: usize,
+) -> Option<Vec<u8>> {
+    match proof.version {
+        0 | 1 => Some(get_signable_bytes(proof, node_id, up_to_hop)),
+        PROOF_VERSION_V2 => Some(get_signable_bytes_v2(proof, node_id, up_to_hop)),
+        _ => None,
+    }
+}
+
 fn verify_hmac(proof: &StreamAuthorizationProof, token: &str) -> bool {
     if proof.hops.is_empty() {
         return false;
@@ -94,7 +151,10 @@ fn verify_hmac(proof: &StreamAuthorizationProof, token: &str) -> bool {
         if hop.key_type != "hmac-sha256" || hop.signature.is_empty() {
             return false;
         }
-        let signable_bytes = get_signable_bytes(proof, &hop.node_id, i);
+        let signable_bytes = match signable_bytes_for_version(proof, &hop.node_id, i) {
+            Some(b) => b,
+            None => return false,
+        };
         let mut mac = match Hmac::<Sha256>::new_from_slice(token.as_bytes()) {
             Ok(m) => m,
             Err(_) => return false,
@@ -288,7 +348,10 @@ fn verify_asymmetric(proof: &StreamAuthorizationProof, ca_source: &str, now_secs
             return false;
         }
 
-        let signable = get_signable_bytes(proof, &hop.node_id, i);
+        let signable = match signable_bytes_for_version(proof, &hop.node_id, i) {
+            Some(b) => b,
+            None => return false,
+        };
         if !verify_hop_signature(&leaf, &signable, &hop.signature) {
             return false;
         }
