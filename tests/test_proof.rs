@@ -138,6 +138,7 @@ fn test_verify_asymmetric_ecdsa_rsa_ed25519_and_rejections() {
                 claims,
             }),
             hops: vec![],
+            version: 0,
         };
 
         let signable = signable_bytes(&proof, "gw-node-1", 0);
@@ -193,6 +194,7 @@ fn test_verify_hmac_multi_hop_chain() {
         target_portal: "http://app".into(),
         client: None,
         hops: vec![],
+        version: 0,
     };
 
     for node in ["gw-1", "relay-2"] {
