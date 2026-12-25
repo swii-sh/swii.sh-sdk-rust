@@ -19,10 +19,21 @@ const OID_CURVE_P384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0
 const OID_ECDSA_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
 const OID_ECDSA_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.3");
 const OID_ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
+const OID_BASIC_CONSTRAINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.19");
+const OID_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.15");
 
 pub fn verify_proof(
     proof: &StreamAuthorizationProof,
     ca_cert: Option<&str>,
+    auth_token: Option<&str>,
+) -> bool {
+    let preloaded = ca_cert.map(load_ca_certs);
+    verify_proof_with_cas(proof, preloaded.as_deref(), auth_token)
+}
+
+pub(crate) fn verify_proof_with_cas(
+    proof: &StreamAuthorizationProof,
+    ca_certs: Option<&[Certificate]>,
     auth_token: Option<&str>,
 ) -> bool {
     let now = SystemTime::now()
@@ -41,8 +52,8 @@ pub fn verify_proof(
     let has_cert = proof.hops.iter().any(|h| !h.cert.is_empty());
 
     if has_cert {
-        match ca_cert {
-            Some(ca) if !ca.trim().is_empty() => verify_asymmetric(proof, ca, now),
+        match ca_certs {
+            Some(cas) if !cas.is_empty() => verify_asymmetric_with_cas(proof, cas, now),
             _ => false,
         }
     } else if let Some(token) = auth_token {
@@ -52,6 +63,16 @@ pub fn verify_proof(
     }
 }
 
+pub fn verify_target_portal(proof: &StreamAuthorizationProof, expected_portal: &str) -> bool {
+    if proof.target_portal.is_empty() {
+        return false;
+    }
+    if !expected_portal.is_empty() && proof.target_portal != expected_portal {
+        return false;
+    }
+    true
+}
+
 pub(crate) fn get_signable_bytes(
     proof: &StreamAuthorizationProof,
     node_id: &str,
@@ -59,10 +80,7 @@ pub(crate) fn get_signable_bytes(
 ) -> Vec<u8> {
     let mut hasher = Sha256::new();
     hasher.update(proof.session_id.as_bytes());
-
-    let exp_bytes = (proof.expires_at as u64).to_be_bytes();
-    hasher.update(exp_bytes);
-
+    hasher.update((proof.expires_at as u64).to_be_bytes());
     hasher.update(proof.target_portal.as_bytes());
 
     if let Some(client) = &proof.client {
@@ -144,7 +162,7 @@ pub(crate) fn signable_bytes_for_version(
 }
 
 fn verify_hmac(proof: &StreamAuthorizationProof, token: &str) -> bool {
-    if proof.hops.is_empty() {
+    if proof.hops.is_empty() || token.is_empty() {
         return false;
     }
     for (i, hop) in proof.hops.iter().enumerate() {
@@ -167,7 +185,7 @@ fn verify_hmac(proof: &StreamAuthorizationProof, token: &str) -> bool {
     true
 }
 
-fn load_ca_certs(ca_source: &str) -> Vec<Certificate> {
+pub(crate) fn load_ca_certs(ca_source: &str) -> Vec<Certificate> {
     let pem_bytes = if ca_source.contains("-----BEGIN CERTIFICATE-----") {
         ca_source.as_bytes().to_vec()
     } else {
@@ -320,13 +338,50 @@ fn verify_hop_signature(leaf: &Certificate, signable: &[u8], sig: &[u8]) -> bool
     false
 }
 
-fn verify_asymmetric(proof: &StreamAuthorizationProof, ca_source: &str, now_secs: u64) -> bool {
-    let ca_certs = load_ca_certs(ca_source);
+fn cert_is_ca(cert: &Certificate) -> bool {
+    let Some(exts) = &cert.tbs_certificate.extensions else {
+        return false;
+    };
+    for ext in exts.iter() {
+        if ext.extn_id == OID_BASIC_CONSTRAINTS {
+            // BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE, ... }
+            // DER: 30 len [01 01 ff ...]
+            let raw = ext.extn_value.as_bytes();
+            if raw.len() >= 5 && raw[0] == 0x30 && raw[2] == 0x01 && raw[3] == 0x01 && raw[4] != 0x00 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn cert_allows_digital_signature(cert: &Certificate) -> bool {
+    let Some(exts) = &cert.tbs_certificate.extensions else {
+        return true;
+    };
+    for ext in exts.iter() {
+        if ext.extn_id == OID_KEY_USAGE {
+            // KeyUsage ::= BIT STRING (DER: 03 len unused_bits first_byte ...)
+            // digitalSignature is bit 0 (MSB 0x80 of first_byte).
+            let raw = ext.extn_value.as_bytes();
+            if raw.len() >= 4 && raw[0] == 0x03 {
+                return (raw[3] & 0x80) != 0;
+            }
+            return false;
+        }
+    }
+    true
+}
+
+fn verify_asymmetric_with_cas(proof: &StreamAuthorizationProof, ca_certs: &[Certificate], now_secs: u64) -> bool {
     if ca_certs.is_empty() {
         return false;
     }
 
     for (i, hop) in proof.hops.iter().enumerate() {
+        if hop.key_type != "asymmetric" && hop.key_type != "ed25519" {
+            return false;
+        }
         if hop.cert.is_empty() {
             return false;
         }
@@ -334,6 +389,13 @@ fn verify_asymmetric(proof: &StreamAuthorizationProof, ca_source: &str, now_secs
             Ok(c) => c,
             Err(_) => return false,
         };
+        if cert_is_ca(&leaf) || !cert_allows_digital_signature(&leaf) {
+            return false;
+        }
+        let is_ed = leaf.tbs_certificate.subject_public_key_info.algorithm.oid == OID_ED25519;
+        if (is_ed && hop.key_type != "ed25519") || (!is_ed && hop.key_type != "asymmetric") {
+            return false;
+        }
         if !cert_is_valid_at(&leaf, now_secs) {
             return false;
         }

@@ -1,6 +1,5 @@
 use crate::config::Config;
 use crate::framing::read_exactly;
-use crate::proof::verify_proof;
 use crate::proto::edge::{Hello, Message as EdgeMessage, Sub};
 use crate::proto::connect::StreamAuthorizationProof;
 use crate::stream::SwiishStream;
@@ -13,6 +12,7 @@ use rustls::RootCertStore;
 pub struct SwiishListener {
     config: Config,
     active_token: Option<String>,
+    ca_certs: Option<std::sync::Arc<Vec<x509_cert::Certificate>>>,
     connection: Connection,
 }
 
@@ -35,16 +35,18 @@ impl SwiishListener {
             .ok_or("Could not resolve gateway address")?;
 
         let mut root_store = RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-        if let Some(ca_path) = &config.ca_cert {
+        let ca_certs = if let Some(ca_path) = &config.ca_cert {
             let cert_data = fs::read(ca_path)?;
             let certs = rustls_pemfile::certs(&mut &cert_data[..])
                 .collect::<Result<Vec<_>, _>>()?;
             for cert in certs {
                 root_store.add(cert)?;
             }
-        }
+            Some(std::sync::Arc::new(crate::proof::load_ca_certs(ca_path)))
+        } else {
+            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            None
+        };
 
         let mut client_crypto = rustls::ClientConfig::builder()
             .with_root_certificates(root_store)
@@ -189,58 +191,78 @@ impl SwiishListener {
             }
         });
 
-        Ok(Self { config, active_token, connection })
+        Ok(Self { config, active_token, ca_certs, connection })
     }
 
     pub async fn accept(&self) -> Result<SwiishStream, Box<dyn std::error::Error + Send + Sync>> {
+        const MAX_PROOF_LEN: usize = 65536;
+        let expected_portal = if !self.config.scheme.is_empty() && !self.config.name.is_empty() {
+            format!("{}://{}", self.config.scheme, self.config.name)
+        } else {
+            String::new()
+        };
+        let expected_sni = self
+            .config
+            .tls_sni
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|sni| format!("{}://{}", self.config.scheme, sni));
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         loop {
-            let (send, mut recv) = self.connection.accept_bi().await?;
-
-            // Read the length prefix
-            let len_bytes = match read_exactly(&mut recv, 4).await {
-                Ok(b) => b,
-                Err(_) => continue,
-            };
-            let len = u32::from_be_bytes(len_bytes.clone().try_into().unwrap()) as usize;
-
-            let mut verified_proof: Option<StreamAuthorizationProof> = None;
-            if len_bytes[0] == 0x00 {
-                // Read StreamAuthorizationProof
-                let payload = match read_exactly(&mut recv, len).await {
-                    Ok(p) => p,
-                    Err(_) => continue,
-                };
-                if payload.is_empty() || payload[0] != 0x00 {
-                    continue; // Invalid proof magic byte
+            tokio::select! {
+                Some(stream) = rx.recv() => {
+                    return Ok(stream);
                 }
-                
-                let proof_bytes = &payload[1..];
-                let proof = match StreamAuthorizationProof::decode(proof_bytes) {
-                    Ok(p) => p,
-                    Err(_) => continue,
-                };
+                res = self.connection.accept_bi() => {
+                    let (send, mut recv) = res?;
+                    let ca_certs = self.ca_certs.clone();
+                    let active_token = self.active_token.clone();
+                    let exp_portal = expected_portal.clone();
+                    let exp_sni = expected_sni.clone();
+                    let tx = tx.clone();
 
-                let verified = verify_proof(
-                    &proof,
-                    self.config.ca_cert.as_deref(),
-                    self.active_token.as_deref(),
-                );
+                    tokio::spawn(async move {
+                        let res = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                            let len_bytes = read_exactly(&mut recv, 4).await.ok()?;
+                            let len = u32::from_be_bytes(len_bytes.clone().try_into().ok()?) as usize;
+                            if len == 0 || len > MAX_PROOF_LEN {
+                                return None;
+                            }
+                            if len_bytes[0] != 0x00 {
+                                // Fail closed: unsigned legacy streams are rejected.
+                                return None;
+                            }
+                            let payload = read_exactly(&mut recv, len).await.ok()?;
+                            if payload.is_empty() || payload[0] != 0x00 {
+                                return None;
+                            }
+                            let proof = StreamAuthorizationProof::decode(&payload[1..]).ok()?;
+                            let verified = crate::proof::verify_proof_with_cas(
+                                &proof,
+                                ca_certs.as_deref().map(|v| v.as_slice()),
+                                active_token.as_deref(),
+                            );
+                            if !verified {
+                                return None;
+                            }
+                            let portal_ok = crate::proof::verify_target_portal(&proof, &exp_portal)
+                                || exp_sni
+                                    .as_deref()
+                                    .map(|s| crate::proof::verify_target_portal(&proof, s))
+                                    .unwrap_or(false);
+                            if !portal_ok {
+                                return None;
+                            }
+                            Some(SwiishStream::with_proof(send, recv, Some(proof)))
+                        }).await;
 
-                if !verified {
-                    continue; // Invalid proof
-                }
-                verified_proof = Some(proof);
-            } else {
-                if self.config.ca_cert.is_some() || self.active_token.is_some() {
-                    continue; // Reject unauthenticated legacy stream when auth is configured
-                }
-                // Fallback / legacy format (e.g. 10 byte header)
-                if read_exactly(&mut recv, len).await.is_err() {
-                    continue;
+                        if let Ok(Some(stream)) = res {
+                            let _ = tx.send(stream).await;
+                        }
+                    });
                 }
             }
-
-            return Ok(SwiishStream::with_proof(send, recv, verified_proof));
         }
     }
 }

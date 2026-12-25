@@ -1,4 +1,4 @@
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OidcConfig {
     pub issuer: String,
     pub client_id: String,
@@ -8,7 +8,20 @@ pub struct OidcConfig {
     pub idp: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+impl std::fmt::Debug for OidcConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcConfig")
+            .field("issuer", &self.issuer)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &if self.client_secret.is_empty() { "" } else { "[REDACTED]" })
+            .field("scopes", &self.scopes)
+            .field("redirect_url", &self.redirect_url)
+            .field("idp", &self.idp)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub struct Config {
     pub gateway_addr: String,
     pub org: Option<String>,
@@ -27,6 +40,30 @@ pub struct Config {
     pub tls_sni: Option<String>,
     pub oidc: Option<OidcConfig>,
     pub insecure_skip_verify: bool,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("gateway_addr", &self.gateway_addr)
+            .field("org", &self.org)
+            .field("domain", &self.domain)
+            .field("network_id", &self.network_id)
+            .field("scheme", &self.scheme)
+            .field("name", &self.name)
+            .field("auth_token", &self.auth_token.as_ref().map(|_| "[REDACTED]"))
+            .field("app_key", &self.app_key.as_ref().map(|_| "[REDACTED]"))
+            .field("oidc_token", &self.oidc_token.as_ref().map(|_| "[REDACTED]"))
+            .field("oidc_token_file", &self.oidc_token_file)
+            .field("token_url", &self.token_url)
+            .field("ca_cert", &self.ca_cert)
+            .field("server_name", &self.server_name)
+            .field("tls_enabled", &self.tls_enabled)
+            .field("tls_sni", &self.tls_sni)
+            .field("oidc", &self.oidc)
+            .field("insecure_skip_verify", &self.insecure_skip_verify)
+            .finish()
+    }
 }
 
 pub struct ConfigBuilder {

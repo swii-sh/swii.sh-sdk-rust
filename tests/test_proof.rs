@@ -7,25 +7,37 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 use swiish_sdk::{verify_proof, ClientIdentity, HopSignature, StreamAuthorizationProof};
 
-fn signable_bytes(proof: &StreamAuthorizationProof, node_id: &str, up_to_hop: usize) -> Vec<u8> {
+fn write_len_prefixed(h: &mut Sha256, b: &[u8]) {
+    h.update((b.len() as u32).to_be_bytes());
+    h.update(b);
+}
+
+fn signable_bytes_v2(proof: &StreamAuthorizationProof, node_id: &str, up_to_hop: usize) -> Vec<u8> {
     let mut h = Sha256::new();
-    h.update(proof.session_id.as_bytes());
+    h.update(b"swiish-proof-v2\0");
+    write_len_prefixed(&mut h, proof.session_id.as_bytes());
     h.update((proof.expires_at as u64).to_be_bytes());
-    h.update(proof.target_portal.as_bytes());
+    write_len_prefixed(&mut h, proof.target_portal.as_bytes());
     if let Some(c) = &proof.client {
-        h.update(c.user_id.as_bytes());
-        h.update(c.realm.as_bytes());
+        h.update([0x01]);
+        write_len_prefixed(&mut h, c.user_id.as_bytes());
+        write_len_prefixed(&mut h, c.realm.as_bytes());
         let mut keys: Vec<&String> = c.claims.keys().collect();
         keys.sort();
+        h.update((keys.len() as u32).to_be_bytes());
         for k in keys {
-            h.update(k.as_bytes());
-            h.update(c.claims[k].as_bytes());
+            write_len_prefixed(&mut h, k.as_bytes());
+            write_len_prefixed(&mut h, c.claims[k].as_bytes());
         }
+    } else {
+        h.update([0x00]);
     }
-    h.update(node_id.as_bytes());
-    for hop in proof.hops.iter().take(up_to_hop) {
-        h.update(hop.node_id.as_bytes());
-        h.update(&hop.signature);
+    write_len_prefixed(&mut h, node_id.as_bytes());
+    let prior: Vec<_> = proof.hops.iter().take(up_to_hop).collect();
+    h.update((prior.len() as u32).to_be_bytes());
+    for hop in prior {
+        write_len_prefixed(&mut h, hop.node_id.as_bytes());
+        write_len_prefixed(&mut h, &hop.signature);
     }
     h.finalize().to_vec()
 }
@@ -45,6 +57,7 @@ fn make_ca_and_leaf(dir: &Path, key_type: &str, leaf_cn: &str) -> (String, Vec<u
     let ca_pem = dir.join("ca.pem");
     let leaf_key = dir.join("leaf.key");
     let leaf_csr = dir.join("leaf.csr");
+    let leaf_ext = dir.join("leaf.ext");
     let leaf_pem = dir.join("leaf.pem");
     let leaf_der = dir.join("leaf.der");
 
@@ -68,16 +81,20 @@ fn make_ca_and_leaf(dir: &Path, key_type: &str, leaf_cn: &str) -> (String, Vec<u
         "req", "-x509", "-new", "-key", ca_key.to_str().unwrap(),
         "-out", ca_pem.to_str().unwrap(), "-days", "1",
         "-subj", "/CN=test-ca",
+        "-addext", "basicConstraints=critical,CA:TRUE",
+        "-addext", "keyUsage=critical,keyCertSign,cRLSign",
     ]);
     openssl(&[
         "req", "-new", "-key", leaf_key.to_str().unwrap(),
         "-out", leaf_csr.to_str().unwrap(),
         "-subj", &format!("/CN={}", leaf_cn),
     ]);
+    fs::write(&leaf_ext, "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n").unwrap();
     openssl(&[
         "x509", "-req", "-in", leaf_csr.to_str().unwrap(),
         "-CA", ca_pem.to_str().unwrap(), "-CAkey", ca_key.to_str().unwrap(),
         "-CAcreateserial", "-out", leaf_pem.to_str().unwrap(), "-days", "1",
+        "-extfile", leaf_ext.to_str().unwrap(),
     ]);
     openssl(&[
         "x509", "-in", leaf_pem.to_str().unwrap(), "-outform", "DER", "-out", leaf_der.to_str().unwrap(),
@@ -138,10 +155,10 @@ fn test_verify_asymmetric_ecdsa_rsa_ed25519_and_rejections() {
                 claims,
             }),
             hops: vec![],
-            version: 0,
+            version: 2,
         };
 
-        let signable = signable_bytes(&proof, "gw-node-1", 0);
+        let signable = signable_bytes_v2(&proof, "gw-node-1", 0);
         let sig = openssl_sign(&dir, &leaf_key, key_type, &signable);
         proof.hops.push(HopSignature {
             node_id: "gw-node-1".into(),
@@ -151,6 +168,24 @@ fn test_verify_asymmetric_ecdsa_rsa_ed25519_and_rejections() {
         });
 
         assert!(verify_proof(&proof, Some(&ca_path), None), "valid {key_type} proof should pass");
+
+        // Unsupported version must be rejected.
+        let mut bad_ver = proof.clone();
+        bad_ver.version = 99;
+        assert!(!verify_proof(&bad_ver, Some(&ca_path), None), "unsupported version must fail for {key_type}");
+
+        // Invalid key type must be rejected.
+        let mut bad_kt = proof.clone();
+        bad_kt.hops[0].key_type = if key_type == "ed25519" { "ed25519-v2".into() } else { "asymmetric-v2".into() };
+        assert!(!verify_proof(&bad_kt, Some(&ca_path), None), "invalid key_type must fail for {key_type}");
+
+        // CA cert used as leaf must be rejected.
+        let ca_der_path = dir.join("ca.der");
+        openssl(&["x509", "-in", &ca_path, "-outform", "DER", "-out", ca_der_path.to_str().unwrap()]);
+        let mut ca_leaf = proof.clone();
+        ca_leaf.hops[0].cert = fs::read(&ca_der_path).unwrap();
+        ca_leaf.hops[0].node_id = "test-ca".into();
+        assert!(!verify_proof(&ca_leaf, Some(&ca_path), None), "CA leaf cert must fail for {key_type}");
 
         // Missing CA must fail closed.
         assert!(!verify_proof(&proof, None, Some("some-token")), "missing CA must fail closed for {key_type}");
@@ -194,11 +229,11 @@ fn test_verify_hmac_multi_hop_chain() {
         target_portal: "http://app".into(),
         client: None,
         hops: vec![],
-        version: 0,
+        version: 2,
     };
 
     for node in ["gw-1", "relay-2"] {
-        let signable = signable_bytes(&proof, node, proof.hops.len());
+        let signable = signable_bytes_v2(&proof, node, proof.hops.len());
         let mut mac = Hmac::<Sha256>::new_from_slice(token.as_bytes()).unwrap();
         mac.update(&signable);
         proof.hops.push(HopSignature {
@@ -212,6 +247,16 @@ fn test_verify_hmac_multi_hop_chain() {
     assert!(verify_proof(&proof, None, Some(token)));
     assert!(!verify_proof(&proof, None, Some("wrong-token")));
 
+    // Unsupported version must be rejected.
+    let mut bad_ver = proof.clone();
+    bad_ver.version = 99;
+    assert!(!verify_proof(&bad_ver, None, Some(token)));
+
+    // Invalid key type must be rejected.
+    let mut bad_kt = proof.clone();
+    bad_kt.hops[0].key_type = "hmac-sha256-v2".into();
+    assert!(!verify_proof(&bad_kt, None, Some(token)));
+
     // Tampering the second hop must fail (verifies multi-hop, not just hop 0).
     let mut bad_hop2 = proof.clone();
     bad_hop2.hops[1].signature[0] ^= 0xff;
@@ -221,4 +266,31 @@ fn test_verify_hmac_multi_hop_chain() {
     let mut empty = proof.clone();
     empty.hops.clear();
     assert!(!verify_proof(&empty, None, Some(token)));
+}
+
+#[test]
+fn test_v2_proof_digest_vector() {
+    let mut claims = HashMap::new();
+    claims.insert("email".into(), "alice@example.com".into());
+    claims.insert("role".into(), "admin".into());
+    let proof = StreamAuthorizationProof {
+        session_id: "sess-vector-1".into(),
+        expires_at: 1893456000,
+        target_portal: "http://app.acme.swii.sh".into(),
+        client: Some(ClientIdentity {
+            user_id: "alice".into(),
+            realm: "acme".into(),
+            claims,
+        }),
+        hops: vec![HopSignature {
+            node_id: "gw-1".into(),
+            key_type: "hmac-sha256".into(),
+            signature: vec![0x01, 0x02, 0x03, 0x04],
+            cert: vec![],
+        }],
+        version: 2,
+    };
+    let digest = signable_bytes_v2(&proof, "relay-2", proof.hops.len());
+    let hex: String = digest.iter().map(|b| format!("{:02x}", b)).collect();
+    assert_eq!(hex, "81d51e377e2e1f9f701ce5e45e883a51ebb072f40f66f2b4ef4118c3fd2d49d6");
 }

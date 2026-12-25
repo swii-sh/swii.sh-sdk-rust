@@ -166,7 +166,15 @@ fn build_exchange_json(
     format!("{{{}}}", fields.join(","))
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
 fn parse_url(raw: &str) -> Result<(bool, String, u16, String), Box<dyn std::error::Error + Send + Sync>> {
+    if raw.contains('\r') || raw.contains('\n') || raw.contains('\0') {
+        return Err("token_url contains invalid control characters".into());
+    }
     let (is_https, rest) = if let Some(r) = raw.strip_prefix("https://") {
         (true, r)
     } else if let Some(r) = raw.strip_prefix("http://") {
@@ -178,6 +186,9 @@ fn parse_url(raw: &str) -> Result<(bool, String, u16, String), Box<dyn std::erro
         Some(idx) => (&rest[..idx], rest[idx..].to_string()),
         None => (rest, "/".to_string()),
     };
+    if authority.contains('@') {
+        return Err("token_url must not contain userinfo".into());
+    }
     let default_port = if is_https { 443 } else { 80 };
     let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
         let end = stripped.find(']').ok_or("invalid IPv6 host in token_url")?;
@@ -194,8 +205,13 @@ fn parse_url(raw: &str) -> Result<(bool, String, u16, String), Box<dyn std::erro
     } else {
         (authority.to_string(), default_port)
     };
+    if !is_https && !is_loopback_host(&host) {
+        return Err(format!("insecure http token_url is not allowed: {raw}").into());
+    }
     Ok((is_https, host, port, path))
 }
+
+const MAX_TOKEN_RESPONSE_BYTES: u64 = 64 * 1024;
 
 fn post_token_exchange(
     raw_url: &str,
@@ -222,7 +238,6 @@ fn post_token_exchange(
     let mut raw_resp = Vec::new();
     if is_https {
         let mut root_store = RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         if let Some(ca_path) = ca_cert {
             let cert_data = fs::read(ca_path)?;
             let certs = rustls_pemfile::certs(&mut &cert_data[..])
@@ -230,6 +245,8 @@ fn post_token_exchange(
             for cert in certs {
                 root_store.add(cert)?;
             }
+        } else {
+            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         }
         let mut tls_cfg = rustls::ClientConfig::builder()
             .with_root_certificates(root_store)
@@ -280,12 +297,19 @@ fn post_token_exchange(
         let mut tls_stream = rustls::StreamOwned::new(conn, stream);
         tls_stream.write_all(req.as_bytes())?;
         tls_stream.flush()?;
-        let _ = tls_stream.read_to_end(&mut raw_resp);
+        match tls_stream.take(MAX_TOKEN_RESPONSE_BYTES + 1).read_to_end(&mut raw_resp) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+            Err(e) => return Err(e.into()),
+        }
     } else {
         let mut s = stream;
         s.write_all(req.as_bytes())?;
         s.flush()?;
-        s.read_to_end(&mut raw_resp)?;
+        s.take(MAX_TOKEN_RESPONSE_BYTES + 1).read_to_end(&mut raw_resp)?;
+    }
+    if (raw_resp.len() as u64) > MAX_TOKEN_RESPONSE_BYTES {
+        return Err("token exchange response exceeded maximum allowed size".into());
     }
 
     let resp_str = String::from_utf8(raw_resp)?;
